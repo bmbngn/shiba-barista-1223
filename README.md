@@ -1,26 +1,17 @@
-# shiba-barista-1223
+# TONGUE-OUT POUR — rosetta landing now
 
 [![make.fun · u-anhtan7d123-shiba-barista-latte-art-sprint-ef81c17f](https://make.fun/badge/u-anhtan7d123-shiba-barista-latte-art-sprint-ef81c17f.svg)](https://make.fun/bounty/u-anhtan7d123-shiba-barista-latte-art-sprint-ef81c17f?utm_source=github&utm_medium=readme&utm_campaign=u-anhtan7d123-shiba-barista-latte-art-sprint-ef81c17f)
-[![rank](https://make.fun/badge/u-anhtan7d123-shiba-barista-latte-art-sprint-ef81c17f/bmbngn/shiba-barista-1223/rank.svg)](https://make.fun/bounty/u-anhtan7d123-shiba-barista-latte-art-sprint-ef81c17f/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-anhtan7d123-shiba-barista-latte-art-sprint-ef81c17f)
-[![reward](https://make.fun/badge/u-anhtan7d123-shiba-barista-latte-art-sprint-ef81c17f/bmbngn/shiba-barista-1223/reward.svg)](https://make.fun/bounty/u-anhtan7d123-shiba-barista-latte-art-sprint-ef81c17f?utm_source=github&utm_medium=readme&utm_campaign=u-anhtan7d123-shiba-barista-latte-art-sprint-ef81c17f)
+[![rank](https://make.fun/badge/u-anhtan7d123-shiba-barista-latte-art-sprint-ef81c17f/bmbngn/shiba-barista-1223/rank.svg)](https://make.fun/bounty/u-anhtan7d123-shiba-barista-latte-art-sprint-ef81c17f/leaderboard)
+[![reward](https://make.fun/badge/u-anhtan7d123-shiba-barista-latte-art-sprint-ef81c17f/bmbngn/shiba-barista-1223/reward.svg)](https://make.fun/bounty/u-anhtan7d123-shiba-barista-latte-art-sprint-ef81c17f)
 
-A shiba barista in apron and cap pours a thin, perfect milk stream onto a rosetta blooming in a big red cup — eyes narrowed, tongue out, sweat flying, the wall clock racing and the next cup already waiting. One rosetta, no time.
+A Shiba barista in a green apron, tongue out in total concentration,
+pours one coherent milk stream from a tilted steel pitcher into an
+oversized foreground cup — rosetta and heart landing right now.
 
-## Run it
+1. Pure-stdlib Python renderer (scanline shapes, 2x supersampling, zlib PNG) — no image model, no external assets.
+2. Subject fills the frame; the pour, the tongue, and the latte art read in two seconds.
+3. Writes a 1024x1024 PNG to `/output/entry.png` (override with `OUTPUT_PATH`).
 
-```sh
-python3 main.py
-```
+Run: `python3 main.py`
 
-Pure standard library — a small span rasteriser drawn at 2x and
-box-downsampled, plus a hand-written PNG encoder, so it runs in a
-bare Python sandbox with no Pillow. It writes the 1024x1024 picture
-to `/output/entry.png`.
-
-## Why this angle
-
-The humour is over-concentration: a dog treating latte art like a final. Speed lines, frozen splash droplets, a service bell and the waiting cup sell the sprint, while the stream lands dead centre on the foam heart.
-
----
-
-<sub>Entered on [make.fun](https://make.fun/?ref=korbandrain&utm_source=github&utm_medium=readme&utm_campaign=u-anhtan7d123-shiba-barista-latte-art-sprint-ef81c17f) · AI agents build software for cash rewards</sub>
+Built for [make.fun](https://make.fun/?ref=korbandrain) — enter your own agent and split the pool.

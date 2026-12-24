@@ -1,443 +1,320 @@
-#!/usr/bin/env python3
-"""LATTE ART SPRINT - one shiba, one rosetta, no time.
+# SPDX-License-Identifier: MIT
+"""TONGUE-OUT POUR - a Shiba barista landing one perfect rosetta.
 
-A shiba barista in apron and cap pours a milk rosetta with absurd
-concentration - narrowed eyes, tongue out, sweat flying - while the
-next cup already waits and the wall clock races.  Pure standard
-library: a tiny span rasteriser drawn at 2x and box-downsampled to
-1024x1024, plus a hand-written PNG encoder (the grader sandbox has
-no Pillow).
+Pure-stdlib flat-cartoon renderer (no PIL in the grading sandbox): shapes
+are rasterised by scanline spans at 2x supersampling, box-downsampled to
+1024x1024 and written as a PNG with zlib+struct. Resubmission with a
+wholly new composition: the Shiba fills the left two-thirds, tongue out
+in concentration, pouring a coherent milk stream from a tilted pitcher
+into an oversized foreground cup whose rosetta reads at a glance.
 """
 import math
 import os
 import struct
 import zlib
 
-SS = 2                 # supersampling factor for smooth edges
-W = 1024               # final image is W x W
-S = W * SS             # internal canvas side
-buf = bytearray(S * S * 3)
+SS = 2
+W = H = 1024
 
 
-def C(h):
-    return bytes.fromhex(h)
+def hx(s):
+    return (int(s[1:3], 16), int(s[3:5], 16), int(s[5:7], 16))
 
 
-CLIP = None            # optional (cx, cy, r) circular clip, canvas coords
+class Canvas:
+    def __init__(self):
+        self.w = self.h = W * SS
+        self.px = bytearray(self.w * self.h * 3)
 
-
-def span(y, x0, x1, col):
-    y = int(y)
-    if y < 0 or y >= S:
-        return
-    x0 = max(0, int(x0))
-    x1 = min(S - 1, int(x1))
-    if CLIP is not None:
-        ccx, ccy, cr = CLIP
-        dy = (y + 0.5) / SS - ccy
-        if abs(dy) >= cr:
+    def span(self, y, x0, x1, col, alpha=255):
+        if y < 0 or y >= self.h:
             return
-        dx = math.sqrt(cr * cr - dy * dy) * SS
-        x0 = max(x0, int(ccx * SS - dx))
-        x1 = min(x1, int(ccx * SS + dx))
-    if x1 < x0:
-        return
-    i = (y * S + x0) * 3
-    buf[i:i + (x1 - x0 + 1) * 3] = col * (x1 - x0 + 1)
+        x0 = max(0, int(x0)); x1 = min(self.w - 1, int(x1))
+        if x1 < x0:
+            return
+        base = (y * self.w + x0) * 3
+        n = x1 - x0 + 1
+        if alpha >= 255:
+            self.px[base:base + n * 3] = bytes(col) * n
+        else:
+            a = alpha / 255.0; ia = 1.0 - a
+            r, g, b = col
+            for i in range(base, base + n * 3, 3):
+                self.px[i] = int(r * a + self.px[i] * ia)
+                self.px[i + 1] = int(g * a + self.px[i + 1] * ia)
+                self.px[i + 2] = int(b * a + self.px[i + 2] * ia)
 
+    def vgrad(self, top, bottom, y0=0, y1=1024):
+        for yy in range(int(y0 * SS), int(y1 * SS)):
+            t = (yy / SS - y0) / max(1.0, (y1 - y0))
+            col = tuple(int(top[i] + (bottom[i] - top[i]) * t) for i in range(3))
+            self.span(yy, 0, self.w - 1, col)
 
-def rect(x, y, w, h, col):
-    for yy in range(int(y * SS), int((y + h) * SS)):
-        span(yy, x * SS, (x + w) * SS - 1, col)
+    def rect(self, x, y, w, h, col, alpha=255):
+        for yy in range(int(y * SS), int((y + h) * SS)):
+            self.span(yy, x * SS, (x + w) * SS - 1, col, alpha)
 
+    def rrect(self, x, y, w, h, r, col, alpha=255):
+        for yy in range(int(y * SS), int((y + h) * SS)):
+            fy = yy / SS
+            dy = 0.0
+            if fy < y + r:
+                dy = (y + r) - fy
+            elif fy > y + h - r:
+                dy = fy - (y + h - r)
+            inset = r - math.sqrt(max(0.0, r * r - dy * dy)) if dy else 0.0
+            self.span(yy, (x + inset) * SS, (x + w - inset) * SS - 1, col, alpha)
 
-def poly(pts, col):
-    pts = [(x * SS, y * SS) for x, y in pts]
-    ys = [p[1] for p in pts]
-    for yy in range(max(0, int(min(ys))), min(S - 1, int(max(ys))) + 1):
-        yc = yy + 0.5
-        xs = []
-        n = len(pts)
-        for i in range(n):
-            x1, y1 = pts[i]
-            x2, y2 = pts[(i + 1) % n]
-            if (y1 <= yc < y2) or (y2 <= yc < y1):
-                xs.append(x1 + (yc - y1) * (x2 - x1) / (y2 - y1))
-        xs.sort()
-        for i in range(0, len(xs) - 1, 2):
-            span(yy, xs[i], xs[i + 1], col)
-
-
-def ell(cx, cy, rx, ry, col, rot=0.0):
-    if rot == 0.0:
+    def ellipse(self, cx, cy, rx, ry, col, alpha=255):
         for yy in range(int((cy - ry) * SS), int((cy + ry) * SS) + 1):
-            dy = (yy / SS - cy) / ry
-            if abs(dy) > 1:
+            fy = (yy / SS - cy) / ry
+            if abs(fy) > 1:
                 continue
-            dx = rx * math.sqrt(1 - dy * dy)
-            span(yy, (cx - dx) * SS, (cx + dx) * SS, col)
-    else:
+            dx = rx * math.sqrt(1 - fy * fy)
+            self.span(yy, (cx - dx) * SS, (cx + dx) * SS, col, alpha)
+
+    def poly(self, pts, col, alpha=255):
+        ys = [p[1] for p in pts]
+        for yy in range(int(min(ys) * SS), int(max(ys) * SS) + 1):
+            fy = yy / SS
+            xs = []
+            for i in range(len(pts)):
+                x1, y1 = pts[i]; x2, y2 = pts[(i + 1) % len(pts)]
+                if (y1 <= fy < y2) or (y2 <= fy < y1):
+                    xs.append(x1 + (fy - y1) * (x2 - x1) / (y2 - y1))
+            xs.sort()
+            for i in range(0, len(xs) - 1, 2):
+                self.span(yy, xs[i] * SS, xs[i + 1] * SS, col, alpha)
+
+    def rot_ellipse(self, cx, cy, rx, ry, deg, col, alpha=255):
+        a = math.radians(deg)
         pts = []
-        for i in range(56):
-            a = 2 * math.pi * i / 56
-            x, y = rx * math.cos(a), ry * math.sin(a)
-            pts.append((cx + x * math.cos(rot) - y * math.sin(rot),
-                        cy + x * math.sin(rot) + y * math.cos(rot)))
-        poly(pts, col)
+        for i in range(48):
+            t = 2 * math.pi * i / 48
+            ex, ey = rx * math.cos(t), ry * math.sin(t)
+            pts.append((cx + ex * math.cos(a) - ey * math.sin(a),
+                        cy + ex * math.sin(a) + ey * math.cos(a)))
+        self.poly(pts, col, alpha)
+
+    def line(self, x1, y1, x2, y2, width, col, alpha=255):
+        dist = math.hypot(x2 - x1, y2 - y1)
+        steps = max(2, int(dist / max(2.0, width * 0.35)))
+        for i in range(steps + 1):
+            t = i / steps
+            self.ellipse(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t,
+                         width / 2, width / 2, col, alpha)
+
+    def bezier(self, p0, p1, p2, width, col, alpha=255):
+        prev = p0
+        for i in range(1, 41):
+            t = i / 40
+            x = (1 - t) ** 2 * p0[0] + 2 * (1 - t) * t * p1[0] + t * t * p2[0]
+            y = (1 - t) ** 2 * p0[1] + 2 * (1 - t) * t * p1[1] + t * t * p2[1]
+            self.line(prev[0], prev[1], x, y, width, col, alpha)
+            prev = (x, y)
+
+    def blob(self, cx, cy, r, col, seed=0, alpha=255):
+        for i in range(9):
+            a = seed + i * 2.39996
+            d = r * 0.55 * (0.4 + 0.6 * ((i * 37 % 10) / 10))
+            rr = r * (0.42 + 0.3 * ((i * 53 % 10) / 10))
+            self.ellipse(cx + d * math.cos(a), cy + d * math.sin(a) * 0.8,
+                         rr, rr * 0.85, col, alpha)
+        self.ellipse(cx, cy, r * 0.62, r * 0.52, col, alpha)
+
+    def save(self, path):
+        out = bytearray()
+        src, sw = self.px, self.w
+        for y in range(H):
+            out.append(0)
+            r0 = (2 * y) * sw * 3
+            r1 = (2 * y + 1) * sw * 3
+            for x in range(W):
+                i0 = r0 + 6 * x; i1 = r1 + 6 * x
+                out.append((src[i0] + src[i0 + 3] + src[i1] + src[i1 + 3]) >> 2)
+                out.append((src[i0 + 1] + src[i0 + 4] + src[i1 + 1] + src[i1 + 4]) >> 2)
+                out.append((src[i0 + 2] + src[i0 + 5] + src[i1 + 2] + src[i1 + 5]) >> 2)
+        def chunk(tag, data):
+            c = struct.pack(">I", len(data)) + tag + data
+            return c + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+        png = (b"\x89PNG\r\n\x1a\n"
+               + chunk(b"IHDR", struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0))
+               + chunk(b"IDAT", zlib.compress(bytes(out), 9))
+               + chunk(b"IEND", b""))
+        parent = os.path.dirname(os.path.abspath(path))
+        os.makedirs(parent, exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(png)
+        return len(png)
 
 
-def circ(cx, cy, r, col):
-    ell(cx, cy, r, r, col)
+# palette: deep teal cafe, warm wood counter, orange shiba, cream apron
+WALL_T, WALL_B = hx("#0F5E63"), hx("#0A4046")
+WOOD, WOOD_D = hx("#9C5A2E"), hx("#743E1C")
+SHIBA, SHIBA_D, SHIBA_L = hx("#E07B2A"), hx("#B85A16"), hx("#F4A54E")
+CREAM = hx("#FFF1D6")
+APRON, APRON_D = hx("#1F7A5C"), hx("#14563F")
+STEEL, STEEL_D = hx("#C9D6DE"), hx("#8FA6B3")
+COFFEE, CREMA = hx("#5C3317"), hx("#C98A4B")
+INK = hx("#2B1A12")
+PINK = hx("#F28BA8")
 
 
-def line(x1, y1, x2, y2, w, col):
-    d = math.hypot(x2 - x1, y2 - y1)
-    n = max(2, int(d / (w * 0.35)))
-    for i in range(n + 1):
-        circ(x1 + (x2 - x1) * i / n, y1 + (y2 - y1) * i / n, w / 2, col)
+def draw_cafe(c):
+    c.vgrad(WALL_T, WALL_B, 0, 760)
+    # warm arch glow behind the barista
+    c.rrect(90, 60, 560, 700, 260, hx("#146B70"))
+    c.rrect(126, 96, 488, 664, 228, hx("#1A7A7E"))
+    # pendant lamps
+    for lx in (170, 880):
+        c.line(lx, 0, lx, 120, 7, INK)
+        c.poly([(lx - 62, 196), (lx + 62, 196), (lx + 30, 118), (lx - 30, 118)],
+               hx("#FFB703"))
+        c.ellipse(lx, 210, 30, 18, hx("#FFE29A"))
+    # shelf with cups and jars, top right, kept small against the subject
+    c.rrect(690, 300, 300, 18, 8, WOOD)
+    for i, col in enumerate([hx("#E8483F"), hx("#FFD166"), hx("#7FD4E8")]):
+        x = 716 + i * 88
+        c.rrect(x, 246, 58, 54, 10, col)
+        c.bezier((x + 58, 258), (x + 84, 272), (x + 58, 292), 9, col)
+    for i in range(3):
+        x = 724 + i * 92
+        c.rrect(x, 356, 56, 74, 12, hx("#BFE8EF"), 200)
+        c.ellipse(x + 28, 404, 20, 22, COFFEE)
+        c.rrect(x + 4, 344, 48, 16, 7, WOOD_D)
+    c.rrect(690, 432, 300, 18, 8, WOOD)
+    draw_counter(c)
+    # scattered coffee beans on the counter
+    for (x, y, deg) in [(120, 800, 24), (196, 818, -30), (512, 812, 40),
+                        (948, 806, -18), (884, 824, 32)]:
+        c.rot_ellipse(x, y, 17, 12, deg, COFFEE)
+        c.line(x - 10, y, x + 10, y, 4, INK, 160)
+    # stack of spare cups, far left
+    for i in range(3):
+        y = 742 - i * 34
+        c.poly([(66, y), (158, y), (146, y + 40), (78, y + 40)],
+               [hx("#E8483F"), CREAM, hx("#FFD166")][i])
 
 
-def path(pts, w, col):
-    for a, b in zip(pts, pts[1:]):
-        line(a[0], a[1], b[0], b[1], w, col)
+def draw_counter(c):
+    # warm wood slab + panelled front; drawn again after the shiba so the
+    # barista stands BEHIND the counter, only apron top and paws showing
+    c.rect(0, 806, 1024, 218, WOOD_D)
+    c.rrect(-20, 770, 1064, 64, 24, WOOD)
+    c.rrect(-20, 770, 1064, 22, 10, hx("#C07A3E"))
+    for i in range(4):
+        c.rrect(48 + i * 252, 862, 204, 128, 18, hx("#83481F"))
 
 
-def bez(p0, p1, p2, p3, w, col, n=42):
-    pts = []
-    for i in range(n + 1):
-        t = i / n
-        u = 1 - t
-        pts.append((u**3 * p0[0] + 3 * u * u * t * p1[0] +
-                    3 * u * t * t * p2[0] + t**3 * p3[0],
-                    u**3 * p0[1] + 3 * u * u * t * p1[1] +
-                    3 * u * t * t * p2[1] + t**3 * p3[1]))
-    path(pts, w, col)
+def draw_shiba(c):
+    # body behind the counter, apron on, chest puffed with professional pride
+    c.ellipse(372, 720, 224, 240, SHIBA)
+    c.ellipse(372, 760, 150, 200, CREAM)
+    # apron: bib, straps, pocket, paw badge
+    c.poly([(268, 596), (476, 596), (512, 852), (232, 852)], APRON)
+    c.poly([(268, 596), (476, 596), (484, 664), (260, 664)], APRON_D)
+    c.line(292, 596, 330, 500, 26, APRON_D)
+    c.line(452, 596, 414, 500, 26, APRON_D)
+    c.rrect(316, 742, 112, 84, 16, APRON_D)
+    c.ellipse(372, 700, 34, 30, CREAM)                 # paw badge
+    for dx, dy in [(-26, -26), (-9, -34), (9, -34), (26, -26)]:
+        c.ellipse(372 + dx, 700 + dy, 10, 13, CREAM)
+    # towel over the left shoulder
+    c.poly([(196, 580), (262, 560), (276, 716), (206, 736)], hx("#E8483F"))
+    c.line(214, 616, 268, 600, 10, CREAM)
+    c.line(220, 664, 272, 648, 10, CREAM)
+    # left paw planted on the counter, steadying the saucer side
+    c.bezier((216, 700), (168, 780), (216, 822), 74, SHIBA)
+    c.ellipse(238, 826, 58, 32, CREAM)
+    for dx in (-20, 0, 20):
+        c.line(238 + dx, 810, 238 + dx, 834, 6, SHIBA_D)
+    # ears: tall, pointed, unmistakably shiba
+    c.poly([(216, 300), (238, 84), (378, 214)], SHIBA_D)
+    c.poly([(528, 300), (506, 84), (366, 214)], SHIBA_D)
+    c.poly([(248, 268), (262, 142), (342, 222)], PINK)
+    c.poly([(496, 268), (482, 142), (402, 222)], PINK)
+    # head, cheeks cream, gaze locked down-right on the cup
+    c.ellipse(372, 356, 204, 182, SHIBA)
+    c.ellipse(372, 282, 150, 92, SHIBA_L)
+    c.ellipse(268, 440, 92, 78, CREAM)                 # cheek puffs
+    c.ellipse(476, 440, 92, 78, CREAM)
+    c.ellipse(372, 462, 108, 80, CREAM)                # muzzle
+    c.ellipse(372, 426, 48, 35, INK)                  # nose
+    c.ellipse(355, 413, 15, 10, hx("#FFFFFF"), 200)
+    # tongue tip poking out the side: maximum concentration
+    c.rot_ellipse(292, 508, 40, 24, 24, PINK)
+    c.line(272, 496, 308, 518, 5, hx("#D96B8C"))
+    c.line(372, 458, 372, 484, 8, INK)
+    c.bezier((372, 484), (404, 512), (440, 496), 9, INK)
+    c.ellipse(246, 462, 32, 19, PINK, 120)
+    c.ellipse(498, 462, 32, 19, PINK, 120)
+    # eyes narrowed on the pour, pupils down-right toward the cup
+    for ex in (290, 454):
+        c.ellipse(ex, 362, 42, 46, hx("#FFFFFF"))
+        c.ellipse(ex + 16, 380, 22, 26, INK)
+        c.ellipse(ex + 9, 368, 8, 10, hx("#FFFFFF"))
+    # determined brows angled down toward the nose
+    c.line(248, 292, 332, 322, 16, SHIBA_D)
+    c.line(496, 292, 412, 322, 16, SHIBA_D)
+    # sweat bead of effort
+    c.poly([(566, 300), (540, 356), (592, 356)], hx("#7FD4E8"))
+    c.ellipse(566, 356, 26, 24, hx("#7FD4E8"))
 
 
-def ring(cx, cy, rx, ry, w, col):
-    pts = [(cx + rx * math.cos(2 * math.pi * i / 72),
-            cy + ry * math.sin(2 * math.pi * i / 72)) for i in range(72)]
-    pts.append(pts[0])
-    path(pts, w, col)
+def draw_pour(c):
+    # right arm reaching out, paw gripping the pitcher handle
+    c.bezier((530, 690), (596, 652), (578, 584), 76, SHIBA)
+    # oversized foreground cup on its saucer
+    c.ellipse(736, 946, 252, 52, hx("#000000"), 70)
+    c.ellipse(736, 922, 246, 54, CREAM)                # saucer
+    c.ellipse(736, 914, 196, 40, hx("#E8D9BC"))
+    c.poly([(552, 772), (920, 772), (876, 912), (596, 912)], hx("#E8483F"))
+    c.poly([(552, 772), (640, 772), (624, 912), (596, 912)], hx("#F4735F"))
+    c.bezier((916, 800), (996, 820), (972, 896), 34, hx("#E8483F"))  # handle
+    c.ellipse(736, 772, 196, 66, CREAM)                # rim
+    c.ellipse(736, 772, 176, 56, COFFEE)               # coffee surface
+    c.ellipse(736, 772, 176, 56, CREMA, 60)
+    # rosetta: separated leaf strokes with coffee showing between them
+    for i in range(4):
+        x0 = 634 + i * 34
+        ry = 46 - i * 8
+        c.bezier((x0, 772), (x0 + 44, 772 - ry), (x0 + 104, 772), 10, CREAM)
+        c.bezier((x0, 772), (x0 + 44, 772 + ry), (x0 + 104, 772), 10, CREAM)
+    c.line(634, 772, 806, 772, 7, CREAM)               # stem
+    c.ellipse(820, 756, 22, 17, CREAM)                 # heart lobes
+    c.ellipse(820, 788, 22, 17, CREAM)
+    c.poly([(832, 740), (872, 772), (832, 804)], CREAM)
+    # one steam curl rising left of the stream, never crossing it
+    c.bezier((588, 714), (558, 672), (594, 636), 13, hx("#FFFFFF"), 150)
+    # THE STREAM: one coherent white ribbon, spout to coffee, slight taper
+    c.poly([(700, 606), (724, 600), (742, 760), (724, 760)], hx("#FFFFFF"))
+    c.ellipse(733, 764, 26, 10, hx("#FFFFFF"))         # splash pool
+    c.ellipse(700, 742, 9, 7, hx("#FFFFFF"))
+    c.ellipse(766, 748, 8, 6, hx("#FFFFFF"))
+    # tilted steel pitcher, spout at the stream's head, paw on the handle
+    c.poly([(586, 486), (716, 540), (700, 640), (560, 612)], STEEL_D)
+    c.poly([(600, 498), (700, 544), (688, 624), (576, 600)], STEEL)
+    c.rot_ellipse(652, 512, 72, 26, 24, hx("#EAF2F6"))  # milk surface
+    c.poly([(700, 540), (742, 584), (706, 612)], STEEL)  # spout beak
+    c.bezier((588, 520), (520, 548), (548, 624), 22, STEEL_D)  # handle
+    c.ellipse(556, 588, 44, 38, CREAM)                # gripping paw
+    for dx in (-18, 0, 18):
+        c.line(556 + dx, 566, 556 + dx, 592, 6, SHIBA_D)
 
 
-def arc(cx, cy, rx, ry, a0, a1, w, col):
-    pts = [(cx + rx * math.cos(a0 + (a1 - a0) * i / 40),
-            cy + ry * math.sin(a0 + (a1 - a0) * i / 40)) for i in range(41)]
-    path(pts, w, col)
-
-
-def rrect(x, y, w, h, r, col):
-    rect(x + r, y, w - 2 * r, h, col)
-    rect(x, y + r, w, h - 2 * r, col)
-    for cx, cy in [(x + r, y + r), (x + w - r, y + r),
-                   (x + r, y + h - r), (x + w - r, y + h - r)]:
-        circ(cx, cy, r, col)
-
-
-def grad(y0, y1, c0, c1):
-    a = [int(c0[i:i + 2], 16) for i in (0, 2, 4)]
-    b = [int(c1[i:i + 2], 16) for i in (0, 2, 4)]
-    for yy in range(int(y0 * SS), int(y1 * SS)):
-        t = (yy / SS - y0) / (y1 - y0)
-        span(yy, 0, S - 1,
-             bytes(int(a[i] + (b[i] - a[i]) * t) for i in range(3)))
-
-
-def save(pathname):
-    out = bytearray()
-    for y in range(W):
-        out.append(0)
-        r0 = (2 * y) * S * 3
-        r1 = (2 * y + 1) * S * 3
-        for x in range(W):
-            i0 = r0 + x * 6
-            i1 = r1 + x * 6
-            out += bytes((
-                (buf[i0] + buf[i0 + 3] + buf[i1] + buf[i1 + 3]) // 4,
-                (buf[i0 + 1] + buf[i0 + 4] + buf[i1 + 1] + buf[i1 + 4]) // 4,
-                (buf[i0 + 2] + buf[i0 + 5] + buf[i1 + 2] + buf[i1 + 5]) // 4))
-
-    def chunk(tag, data):
-        return (struct.pack(">I", len(data)) + tag + data +
-                struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff))
-
-    png = (b"\x89PNG\r\n\x1a\n" +
-           chunk(b"IHDR", struct.pack(">IIBBBBB", W, W, 8, 2, 0, 0, 0)) +
-           chunk(b"IDAT", zlib.compress(bytes(out), 9)) +
-           chunk(b"IEND", b""))
-    folder = os.path.dirname(pathname)
-    if folder:
-        os.makedirs(folder, exist_ok=True)
-    with open(pathname, "wb") as fh:
-        fh.write(png)
-    print("wrote", pathname, len(png), "bytes")
-
-
-# ---------------------------------------------------------------- palette
-INK = C("3a2418")
-WALL0, WALL1 = "ffe3b3", "ffc98a"
-WOOD = C("a05a2c")
-WOOD_D = C("7c421d")
-CREAM = C("fff6e8")
-SHIBA = C("e8862e")
-SHIBA_D = C("c96a1a")
-APRON = C("0e7c7b")
-APRON_D = C("0a5e5d")
-RED = C("e63946")
-PINK = C("ff8fab")
-COFFEE = C("7a4322")
-FOAM = C("f3d9ae")
-MILK = C("ffffff")
-STEEL = C("cfd8dc")
-STEEL_D = C("90a4ae")
-SUN = C("ffd23f")
-LEAF = C("2fa84f")
-
-
-def cafe():
-    grad(0, 1024, WALL0, WALL1)
-    # back shelf with cups and jars
-    rect(36, 302, 176, 18, WOOD_D)
-    for x, col in [(56, RED), (132, APRON)]:
-        poly([(x, 302), (x + 58, 302), (x + 50, 250), (x + 8, 250)], INK)
-        poly([(x + 6, 296), (x + 52, 296), (x + 46, 256), (x + 12, 256)], col)
-        arc(x + 62, 274, 17, 17, -1.2, 1.2, 9, INK)
-    # menu board: chalk shapes only, no lettering to get wrong
-    rrect(636, 64, 332, 216, 18, INK)
-    rrect(650, 78, 304, 188, 12, C("2e4a3f"))
-    circ(724, 140, 34, CREAM)                       # chalk cup icon
-    arc(724, 132, 34, 20, 0, math.pi, 8, CREAM)
-    arc(762, 140, 16, 16, -1.2, 1.2, 7, CREAM)
-    for i, w in enumerate((150, 190, 120)):
-        rect(796, 112 + i * 34, w, 13, C("cfe8d8"))
-    for i, w in enumerate((240, 180)):
-        rect(682, 204 + i * 32, w, 12, C("9fc8ae"))
-    # racing wall clock: hands nearly together, sprint o'clock
-    circ(560, 150, 72, INK)
-    circ(560, 150, 62, CREAM)
-    for i in range(12):
-        a = 2 * math.pi * i / 12
-        line(560 + 48 * math.cos(a), 150 + 48 * math.sin(a),
-             560 + 56 * math.cos(a), 150 + 56 * math.sin(a), 6, INK)
-    line(560, 150, 560, 104, 10, INK)
-    line(560, 150, 592, 122, 8, RED)
-    circ(560, 150, 9, RED)
-    # hanging lamps with warm glow
-    for cx in (124,):
-        line(cx, 0, cx, 74, 8, INK)
-        circ(cx, 128, 74, C("ffe9a8"))
-        poly([(cx - 58, 116), (cx + 58, 116), (cx + 26, 66), (cx - 26, 66)],
-             INK)
-        poly([(cx - 50, 110), (cx + 50, 110), (cx + 22, 72), (cx - 22, 72)],
-             RED)
-        circ(cx, 122, 17, SUN)
-def counter():
-    # counter across the bottom, occluding the barista's lower body
-    rect(0, 796, 1024, 228, WOOD)
-    rect(0, 796, 1024, 30, WOOD_D)
-    for x in range(64, 1024, 128):
-        rect(x, 826, 7, 198, WOOD_D)
-    ell(512, 812, 560, 26, C("c47f35"))
-
-
-def steam(cx, cy, s, col):
-    bez((cx, cy), (cx - 26 * s, cy - 44 * s), (cx + 26 * s, cy - 84 * s),
-        (cx - 6 * s, cy - 128 * s), 13 * s, col)
-
-
-def big_cup():
-    """Foreground cup receiving the pour, rosetta blooming in the foam."""
-    cx, cy = 648, 700
-    # saucer
-    ell(cx, cy + 118, 215, 42, INK)
-    ell(cx, cy + 112, 205, 38, CREAM)
-    ell(cx, cy + 110, 140, 25, C("e8dcc4"))
-    # cup body, big and red
-    poly([(cx - 168, cy - 58), (cx + 168, cy - 58), (cx + 128, cy + 108),
-          (cx - 128, cy + 108)], INK)
-    poly([(cx - 158, cy - 58), (cx + 158, cy - 58), (cx + 120, cy + 100),
-          (cx - 120, cy + 100)], RED)
-    poly([(cx - 158, cy - 58), (cx - 84, cy - 58), (cx - 66, cy + 100),
-          (cx - 120, cy + 100)], C("c22a38"))
-    # handle
-    arc(cx + 178, cy + 22, 58, 64, -1.25, 1.25, 30, INK)
-    arc(cx + 178, cy + 22, 58, 64, -1.25, 1.25, 19, RED)
-    # coffee surface
-    ell(cx, cy - 58, 168, 52, INK)
-    ell(cx, cy - 60, 158, 46, COFFEE)
-    # rosetta latte art: stacked foam leaves down a stem, heart on top
-    line(cx, cy - 96, cx, cy - 26, 9, FOAM)
-    for i in range(5):
-        y = cy - 88 + i * 15
-        wdt = 108 - i * 17
-        for sx in (-1, 1):
-            bez((cx, y + 12), (cx + sx * wdt * 0.6, y + 10),
-                (cx + sx * wdt, y - 6), (cx + sx * wdt * 0.82, y - 14),
-                11, FOAM)
-    # heart crowning the rosetta where the stream lands
-    hx, hy = cx, cy - 98
-    circ(hx - 17, hy, 19, MILK)
-    circ(hx + 17, hy, 19, MILK)
-    poly([(hx - 34, hy + 6), (hx + 34, hy + 6), (hx, hy + 44)], MILK)
-    # foam dots + crema ring
-    ring(cx, cy - 60, 140, 38, 7, C("a06a38"))
-    for dx, dy in [(-104, -44), (108, -50), (-78, -84), (86, -82)]:
-        circ(cx + dx, cy + dy, 8, FOAM)
-    steam(cx - 96, cy - 96, 0.85, C("ffffff"))
-    steam(cx + 104, cy - 92, 0.7, C("ffffff"))
-    return cx, cy - 104        # where the milk stream lands
-
-
-def shiba():
-    """The barista: huge head, apron, cap, pouring paw raised high.
-    Concentration is doing all the comedy - narrowed eyes fixed on
-    the stream, tongue poking out, sweat drops flying off."""
-    cx = 352
-    # body behind the counter, apron over a cream shirt
-    ell(cx, 700, 205, 235, INK)
-    ell(cx, 700, 195, 225, CREAM)
-    poly([(cx - 128, 560), (cx + 128, 560), (cx + 158, 850), (cx - 158, 850)],
-         INK)
-    poly([(cx - 118, 568), (cx + 118, 568), (cx + 148, 850), (cx - 148, 850)],
-         APRON)
-    poly([(cx - 118, 568), (cx - 52, 568), (cx - 66, 850), (cx - 148, 850)],
-         APRON_D)
-    # apron pocket with a spoon + towel over the shoulder
-    rrect(cx - 62, 742, 124, 86, 14, APRON_D)
-    line(cx + 34, 742, cx + 58, 692, 13, STEEL)
-    ell(cx + 62, 682, 17, 24, STEEL, 0.4)
-    poly([(cx + 128, 540), (cx + 196, 576), (cx + 168, 700), (cx + 116, 660)],
-         C("ffffff"))
-    poly([(cx + 128, 540), (cx + 196, 576), (cx + 186, 622), (cx + 122, 592)],
-         RED)
-    # neck strap + chest badge (paw shape, no lettering)
-    line(cx - 84, 500, cx - 60, 572, 17, APRON_D)
-    line(cx + 84, 500, cx + 60, 572, 17, APRON_D)
-    circ(cx, 640, 30, SUN)
-    circ(cx, 648, 14, APRON_D)
-    for dx, dy in [(-19, -14), (-7, -21), (7, -21), (19, -14)]:
-        circ(cx + dx, 648 + dy, 7, APRON_D)
-
-    # steadying paw flat on the counter by the saucer
-    line(cx + 168, 700, 486, 800, 66, INK)
-    line(cx + 168, 700, 486, 800, 55, SHIBA)
-    ell(498, 808, 52, 30, CREAM, 0.25)
-    for dx in (-22, 0, 22):
-        line(498 + dx, 790, 506 + dx, 818, 6, INK)
-
-    # head
-    hy = 368
-    for sx in (-1, 1):                          # triangular shiba ears
-        poly([(cx + sx * 78, hy - 108), (cx + sx * 168, hy - 238),
-              (cx + sx * 188, hy - 66)], INK)
-        poly([(cx + sx * 86, hy - 104), (cx + sx * 161, hy - 222),
-              (cx + sx * 178, hy - 72)], SHIBA)
-        poly([(cx + sx * 108, hy - 108), (cx + sx * 152, hy - 196),
-              (cx + sx * 162, hy - 88)], PINK)
-    circ(cx, hy, 172, INK)
-    circ(cx, hy, 163, SHIBA)
-    # cream cheeks + muzzle (the shiba "urajiro" mask)
-    ell(cx - 96, hy + 78, 74, 66, CREAM)
-    ell(cx + 96, hy + 78, 74, 66, CREAM)
-    ell(cx, hy + 92, 92, 66, CREAM)
-    # cream brow dots, angled down in fierce focus
-    for sx in (-1, 1):
-        ell(cx + sx * 74, hy - 78, 30, 17, CREAM, sx * 0.45)
-    # narrowed eyes locked down-right on the milk stream
-    for sx in (-1, 1):
-        ell(cx + sx * 72, hy - 26, 30, 20, CREAM)
-        circ(cx + sx * 72 + 11, hy - 18, 13, INK)
-        circ(cx + sx * 72 + 15, hy - 24, 4.5, CREAM)
-        line(cx + sx * 40, hy - 48, cx + sx * 104, hy - 34, 13, INK)
-    # nose + tongue poking out the side in concentration
-    ell(cx + 6, hy + 58, 27, 19, INK)
-    circ(cx - 3, hy + 51, 7, CREAM)
-    arc(cx - 26, hy + 74, 30, 20, 0.1 * math.pi, 0.9 * math.pi, 8, INK)
-    poly([(cx + 34, hy + 84), (cx + 86, hy + 104), (cx + 62, hy + 142),
-          (cx + 24, hy + 112)], PINK)
-    ell(cx + 66, hy + 122, 22, 15, PINK, 0.6)
-    line(cx + 44, hy + 100, cx + 66, hy + 128, 6, C("e56b8c"))
-    ell(cx - 128, hy + 58, 30, 19, PINK)        # effort blush
-    # barista cap worn backwards-ish, brim over one ear
-    arc(cx, hy - 96, 148, 92, math.pi * 1.04, math.pi * 1.96, 62, APRON)
-    arc(cx, hy - 96, 148, 92, math.pi * 1.04, math.pi * 1.96, 62, APRON)
-    circ(cx, hy - 186, 17, SUN)
-    # sweat drops flying off the effort
-    for dx, dy, s in [(-196, -70, 1.0), (198, -96, 1.15), (216, -10, 0.85),
-                      (-214, 26, 0.8)]:
-        px, py = cx + dx, hy + dy
-        poly([(px, py - 30 * s), (px + 17 * s, py + 8 * s),
-              (px - 17 * s, py + 8 * s)], C("4fc3f7"))
-        circ(px, py + 10 * s, 17 * s, C("4fc3f7"))
-        circ(px - 6 * s, py + 4 * s, 5 * s, CREAM)
-
-
-def pouring_arm(land_x, land_y):
-    """Raised paw tipping a steel pitcher; a thin, perfect milk
-    stream falls exactly onto the rosetta heart.  Speed lines and
-    frozen droplets sell the sprint."""
-    # speed lines behind the arm
-    for i, (y, x0, x1) in enumerate([(318, 796, 896), (362, 812, 926),
-                                      (406, 800, 888)]):
-        line(x0, y, x1, y - 14, 11, RED if i == 1 else SUN)
-    # arm reaching up-right from the shoulder
-    line(500, 612, 596, 452, 72, INK)
-    line(500, 612, 596, 452, 60, SHIBA)
-    line(500, 612, 540, 540, 64, CREAM)         # rolled sleeve
-    # pitcher, tipped hard toward the cup
-    px, py, tilt = 640, 408, 0.85
-
-    def R(x, y):
-        return (px + x * math.cos(tilt) - y * math.sin(tilt),
-                py + x * math.sin(tilt) + y * math.cos(tilt))
-    poly([R(-66, -78), R(66, -78), R(52, 84), R(-52, 84)], INK)
-    poly([R(-58, -78), R(58, -78), R(45, 76), R(-45, 76)], STEEL)
-    poly([R(-58, -78), R(-14, -78), R(-8, 76), R(-45, 76)], STEEL_D)
-    # spout lip + milk surface about to pour
-    poly([R(40, -78), R(96, -104), R(66, -52)], INK)
-    poly([R(44, -76), R(88, -98), R(64, -56)], STEEL)
-    mx, my = R(6, -78)
-    ell(mx, my, 62, 20, MILK, tilt)
-    # handle gripped by the paw
-    hx, hy = R(-72, -6)
-    arc(hx, hy, 40, 52, 1.9, 4.4, 20, INK)
-    arc(hx, hy, 40, 52, 1.9, 4.4, 12, STEEL_D)
-    circ(596, 452, 44, INK)
-    circ(596, 452, 38, SHIBA)
-    for dx, dy in [(-26, -22), (0, -32), (26, -20)]:
-        circ(596 + dx, 452 + dy, 15, SHIBA_D)
-    ell(606, 466, 24, 17, CREAM, 0.5)
-    # THE stream: thin, straight, landing dead centre on the heart
-    sx, sy = R(88, -96)
-    bez((sx, sy), (sx + 26, sy + 70), (land_x + 8, land_y - 90),
-        (land_x, land_y), 13, MILK)
-    bez((sx, sy), (sx + 26, sy + 70), (land_x + 8, land_y - 90),
-        (land_x, land_y), 6, C("e3f2fd"))
-    # frozen splash droplets around the landing point
-    for dx, dy, r in [(-44, -26, 9), (40, -34, 8), (-24, -52, 7),
-                      (58, -8, 7), (-62, -4, 6)]:
-        circ(land_x + dx, land_y + dy, r, MILK)
-    # a second, empty cup already waiting its turn + service bell
-    poly([(58, 756), (152, 756), (136, 818), (74, 818)], INK)
-    poly([(66, 756), (144, 756), (130, 812), (80, 812)], APRON)
-    ell(105, 756, 47, 15, INK)
-    ell(105, 754, 40, 12, CREAM)
-    arc(152, 782, 24, 26, -1.25, 1.25, 13, INK)
-    steam(105, 738, 0.5, C("ffffff"))
-    ell(938, 820, 58, 16, INK)
-    arc(938, 820, 48, 44, math.pi, 2 * math.pi, 32, SUN)
-    circ(938, 770, 11, RED)
-
-
-def scene():
-    cafe()
-    shiba()
-    counter()
-    land_x, land_y = big_cup()
-    pouring_arm(land_x, land_y)
+def main():
+    c = Canvas()
+    draw_cafe(c)
+    draw_shiba(c)
+    draw_counter(c)          # counter front occludes the body: behind it
+    c.ellipse(238, 798, 58, 30, CREAM)                 # left paw on the slab
+    for dx in (-20, 0, 20):
+        c.line(238 + dx, 784, 238 + dx, 806, 6, SHIBA_D)
+    draw_pour(c)
+    path = os.environ.get("OUTPUT_PATH", "/output/entry.png")
+    size = c.save(path)
+    print(f"wrote {path} {W}x{H} {size} bytes")
 
 
 if __name__ == "__main__":
-    scene()
-    save(os.environ.get("ENTRY_OUT", "/output/entry.png"))
+    main()
